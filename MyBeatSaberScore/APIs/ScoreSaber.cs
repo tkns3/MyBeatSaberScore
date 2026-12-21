@@ -3,13 +3,18 @@ using MyBeatSaberScore.Utility;
 using System;
 using System.Collections.Generic;
 using System.Text.Json;
+using Newtonsoft.Json;
 using System.Threading.Tasks;
 
 namespace MyBeatSaberScore.APIs
 {
-    public static class ScoreSaber
+    public static partial class ScoreSaber
     {
         private static readonly log4net.ILog _logger = log4net.LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod()?.DeclaringType);
+
+        private const string ApiBaseUrl = "https://scoresaber.com/api/v2";
+        private const int DefaultRealmId = 1;
+        public const int Ppv3RealmId = 2;
 
         public enum GetScoresResult
         {
@@ -20,36 +25,33 @@ namespace MyBeatSaberScore.APIs
 
         public static async Task<(GetScoresResult, PlayerScoreCollection)> GetPlayerScores(string playerId, int limit, int page)
         {
-            string url = $"https://scoresaber.com/api/player/{playerId}/scores?sort=recent&limit={limit}&page={page}";
+            string url = $"{ApiBaseUrl}/players/{Uri.EscapeDataString(playerId)}/scores?realmId={Ppv3RealmId}&personalBest=true&sort=recent&limit={limit}&page={page}";
 
             try
             {
                 _logger.Info(url);
-                var httpsResponse = await HttpTool.Client.GetAsync(url);
-
-                // metadata.totalと取得できるデータ数が一致しないことがある。
-                // そのため全てのデータを取得できたかの判定にmetadata.totalを使えない。
-                // データがないページまで到達した(404 NotFoundが返ってくる)場合は成功扱いにする。
-                if (httpsResponse.StatusCode == System.Net.HttpStatusCode.NotFound)
+                var response = await HttpTool.GetAndDeserialize<V2PlayerScores>(url);
+                if (response.metadata.page != page || response.metadata.totalPages < 0 ||
+                    (response.data.Count == 0 && page <= response.metadata.totalPages && response.metadata.totalItems > 0))
                 {
-                    return (GetScoresResult.FINISH, new PlayerScoreCollection());
+                    throw new JsonSerializationException("Unexpected ScoreSaber score pagination.");
                 }
 
-                var responseContent = await httpsResponse.Content.ReadAsStringAsync();
-                var collection = JsonSerializer.Deserialize<PlayerScoreCollection>(responseContent);
-
-                if (collection?.playerScores?.Count > 0)
+                var collection = new PlayerScoreCollection
                 {
-                    return (GetScoresResult.CONTINUE, collection);
-                }
-
-                // [2022/10/12]
-                // APIの仕様が変わったのか最終ページの次を指定すると404 Not Foundではなく200 OKのCount=0が返ってくるようになっている
-                // 200 OKのCount=0も終了扱いにする
-                if (collection?.playerScores?.Count == 0)
-                {
-                    return (GetScoresResult.FINISH, new PlayerScoreCollection());
-                }
+                    playerScores = response.data.ConvertAll(item => new PlayerScore
+                    {
+                        score = item.score.ToScore(),
+                        leaderboard = item.leaderboard.ToLeaderboard()
+                    }),
+                    metadata = new Metadata
+                    {
+                        total = response.metadata.totalItems,
+                        page = response.metadata.page,
+                        itemsPerPage = response.metadata.itemsPerPage
+                    }
+                };
+                return (page >= response.metadata.totalPages ? GetScoresResult.FINISH : GetScoresResult.CONTINUE, collection);
             }
             catch (Exception ex)
             {
@@ -57,35 +59,6 @@ namespace MyBeatSaberScore.APIs
             }
 
             return (GetScoresResult.FAIL, new PlayerScoreCollection());
-        }
-
-        /// <summary>
-        /// 
-        /// </summary>
-        /// <param name="minStar"></param>
-        /// <param name="maxStar"></param>
-        /// <param name="page">1～</param>
-        /// <param name="category">0:trending, 1:date ranked, 2:scores set, 3:star difficulty, 4:author (default 1)</param>
-        /// <param name="sort">0:descending, 1:ascending (default 0)</param>
-        /// <param name="ranked">0:false, 1:true (default 1)</param>
-        /// <param name="verified">0:false, 1:true (defult 1)</param>
-        /// <returns></returns>
-        public static async Task<LeaderboardInfoCollection> GetLeaderboards(int minStar, int maxStar, int page, int category = 1, int sort = 0, int ranked = 1, int verified = 1)
-        {
-            string url = $"https://scoresaber.com/api/leaderboards?category={category}&maxStar={maxStar}&minStar={minStar}&page={page}&ranked={ranked}&sort={sort}&verified={verified}";
-
-            try
-            {
-                _logger.Info(url);
-                var result = await HttpTool.GetAndDeserialize<LeaderboardInfoCollection>(url);
-                return result;
-            }
-            catch (Exception ex)
-            {
-                _logger.Warn($"{url}: {ex}");
-            }
-
-            return new LeaderboardInfoCollection();
         }
 
         public static async Task<LeaderboardInfo> GetLeaderboard(string hash, BeatMapDifficulty mapDifficulty, BeatMapMode mapMode)
@@ -112,13 +85,13 @@ namespace MyBeatSaberScore.APIs
                 BeatMapMode.GeneragedDegree360 => "SoloGenerated360Degree",
                 _ => "SoloStandard",
             };
-            string url = $"https://scoresaber.com/api/leaderboard/by-hash/{hash}/info?difficulty={difficulty}&mode={mode}";
+            string url = $"{ApiBaseUrl}/leaderboards/hash/{Uri.EscapeDataString(hash)}/{mode}/{difficulty}?realmId={Ppv3RealmId}";
 
             try
             {
                 _logger.Info(url);
-                var result = await HttpTool.GetAndDeserialize<LeaderboardInfo>(url);
-                return result;
+                var result = await HttpTool.GetAndDeserialize<V2Leaderboard>(url);
+                return result.ToLeaderboard();
             }
             catch (Exception ex)
             {
@@ -130,26 +103,25 @@ namespace MyBeatSaberScore.APIs
 
         public static async Task<PlayerProfile> GetPlayerInfo(string playerId)
         {
-            string url = $"https://scoresaber.com/api/player/{playerId}/full";
+            string profileUrl = $"{ApiBaseUrl}/players/{Uri.EscapeDataString(playerId)}/basic";
+            string ppv3Url = $"{profileUrl}?realmId={Ppv3RealmId}";
+            string defaultUrl = $"{profileUrl}?realmId={DefaultRealmId}";
 
             try
             {
-                _logger.Info(url);
-                var result = await HttpTool.GetAndDeserialize<PlayerProfile>(url);
-                return result;
+                _logger.Info(ppv3Url);
+                _logger.Info(defaultUrl);
+                var ppv3Profile = HttpTool.GetAndDeserialize<V2PlayerProfile>(ppv3Url);
+                var defaultProfile = HttpTool.GetAndDeserialize<V2PlayerProfile>(defaultUrl);
+                await Task.WhenAll(ppv3Profile, defaultProfile);
+                return (await ppv3Profile).ToProfile(await defaultProfile);
             }
             catch (Exception ex)
             {
-                _logger.Warn($"{url}: {ex}");
+                _logger.Warn($"{profileUrl}: {ex}");
             }
 
             return new PlayerProfile();
-        }
-
-        public class LeaderboardInfoCollection
-        {
-            public List<LeaderboardInfo> leaderboards { get; set; } = new();
-            public Metadata metadata { get; set; } = new();
         }
 
         public class PlayerScoreCollection
@@ -171,6 +143,8 @@ namespace MyBeatSaberScore.APIs
             public long rank { get; set; }
             public long baseScore { get; set; }
             public long modifiedScore { get; set; }
+            public double? accuracy { get; set; }
+            public string? playOutcome { get; set; }
             public double pp { get; set; }
             public double weight { get; set; }
             public string modifiers { get; set; } = "";
@@ -238,6 +212,7 @@ namespace MyBeatSaberScore.APIs
             public DateTimeOffset? qualifiedDate { get; set; }
             public DateTimeOffset? lovedDate { get; set; }
             public bool ranked { get; set; }
+            public int? realmId { get; set; }
             public bool qualified { get; set; }
             public bool loved { get; set; }
             public double maxPP { get; set; }

@@ -9,7 +9,7 @@ namespace MyBeatSaberScore.Model
         /// <summary>
         /// マップ情報
         /// </summary>
-        public BeatMapData Map { get; }
+        public BeatMapData Map { get; private set; }
 
         /// <summary>
         /// BeatLeaderのスコア
@@ -85,7 +85,8 @@ namespace MyBeatSaberScore.Model
             }
 
             Map = map;
-            ScoreSaber = new(map, score, results);
+            ScoreSaber = new();
+            SetScoreSaber(score, results);
             BeatLeader = new();
             SongFullName = $"{map.SongName} {map.SongSubName} / {map.SongAuthorName} [ {map.MapperName} ]";
             NumOfKey = new NumOfKey() { Key = (map.Key.Length > 0) ? Convert.ToInt64(map.Key, 16) : 0, IsDeleted = map.Deleted };
@@ -107,6 +108,19 @@ namespace MyBeatSaberScore.Model
             Cover = BeatMapCover.GetCoverLocalPath(map.Hash);
             CoverUrl = $"https://eu.cdn.beatsaver.com/{map.Hash}.jpg";
             IsShowChekdOnlySelected = true;
+        }
+
+        internal void SetScoreSaber(ScoreSaber.PlayerScore score, ScoreSaberPlayHistory.SpecificMapPlayHistory results)
+        {
+            if (score.leaderboard.realmId.HasValue)
+            {
+                // The map dictionary is shared with unplayed rows and other users.
+                Map = Map.Clone();
+                Map.ScoreSaber.Ranked = score.leaderboard.ranked;
+                Map.ScoreSaber.RankedTime = score.leaderboard.rankedDate;
+                Map.ScoreSaber.Star = score.leaderboard.stars;
+            }
+            ScoreSaber.Set(Map, score, results);
         }
 
         BeatMapData CreateBeatMapData(ScoreSaber.PlayerScore score)
@@ -551,12 +565,17 @@ namespace MyBeatSaberScore.Model
             // ランク譜面のスコアで score.leaderboard.maxScore が正しくない譜面が存在する。
             // 以上からランク譜面は map.MaxScore を優先して使い、ランク譜面以外は score.leaderboard.maxScore を優先して使う。
 
-            long maxScore = (map.ScoreSaber.Ranked) ? (map.MaxScore) : ((score.leaderboard.maxScore > 0) ? score.leaderboard.maxScore : map.MaxScore);
+            bool useApiMaxScore = score.leaderboard.maxScore > 0 &&
+                (score.leaderboard.realmId.HasValue || !map.ScoreSaber.Ranked);
+            long maxScore = useApiMaxScore ? score.leaderboard.maxScore : map.MaxScore;
             Reference = score;
             TimeSet = (score.score.modifiedScore >= 0) ? score.score.timeSet : null;
             ModifiedScore = score.score.modifiedScore;
-            Acc = (maxScore > 0 && score.score.modifiedScore > 0) ? (double)score.score.modifiedScore * 100 / maxScore : 0;
-            AccDifference = (maxScore > 0 && results.LatestChange() > 0) ? (double)results.LatestChange() * 100 / maxScore : 0;
+            Acc = score.score.accuracy.HasValue
+                ? score.score.accuracy.Value * 100
+                : maxScore > 0 && score.score.modifiedScore > 0 ? (double)score.score.modifiedScore * 100 / maxScore : 0;
+            long scoreChange = results.LatestChange(unmodified: score.score.accuracy.HasValue);
+            AccDifference = maxScore > 0 && scoreChange > 0 ? (double)scoreChange * 100 / maxScore : 0;
             IsFirstScore = results.Count == 1;
             IsFirstClear = results.IsFirstClear();
             ClearStatus = (IsFirstScore ? 1 : 0) + (IsFirstClear ? 2 : 0);
@@ -569,7 +588,9 @@ namespace MyBeatSaberScore.Model
             Bad = score.score.badCuts;
             FullCombo = (score.score.fullCombo) ? "FC" : "";
             WorldRank = score.score.rank;
-            ResultType = GetPlayResultType(ModifiedScore, Modifiers);
+            ResultType = score.score.playOutcome != null && score.score.playOutcome != "CLEAR"
+                ? PlayResultType.Failure
+                : GetPlayResultType(ModifiedScore, Modifiers);
         }
     }
 

@@ -43,7 +43,7 @@ namespace MyBeatSaberScore.Utility
 
         public static async Task<T> GetAndDeserialize<T>(string url)
         {
-            var res = await HttpTool.Client.GetAsync(url);
+            using var res = await HttpTool.Client.GetAsync(url);
             if (!res.IsSuccessStatusCode)
             {
                 throw new HttpFailuerException(res.StatusCode, $"http status is {res.StatusCode}");

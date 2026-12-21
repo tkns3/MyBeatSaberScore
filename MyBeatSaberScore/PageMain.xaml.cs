@@ -345,6 +345,7 @@ namespace MyBeatSaberScore
             {
                 // 表示切替用に新しいProfileIDのUserDataを生成、有効なProfileIDだとわかるまで一時データとして扱う
                 scoreSaberUserData = new ScoreSaberUserData(XaProfileId.Text);
+                scoreSaberUserData.LoadAllFromLocalFile();
                 beatLeaderUserData = new BeatLeaderUserData(XaProfileId.Text);
 
                 // プロフィール、スコアの表示をクリア
@@ -399,6 +400,10 @@ namespace MyBeatSaberScore
                 Application.Current.Dispatcher.Invoke(() =>
                 {
                     _viewModel.GridItemsViewSource.Source = AppData.SelectedUser.ScoresOfPlayedAndAllRanked;
+                    if (_viewModel.ViewTargetHasScoreSaber)
+                    {
+                        _viewModel.SetPlayerProfile(scoreSaberUserData.Profile);
+                    }
                     XaDataGrid.ItemsSource = _viewModel.GridItemsViewSource.View;
                     XaDataGrid.SelectedIndex = -1;
                 });
@@ -434,10 +439,6 @@ namespace MyBeatSaberScore
                     _ = ssExecuter.ExecuteStep();
                 }
 
-                if (ssExecuter.CurrentStatus == IStepExecuter.Status.Completed)
-                {
-                    AppData.SelectedUser.ScoreSaber.SaveAllToLocalFile();
-                }
                 _viewModel.Task2ProgressValue += 1;
                 return ssExecuter.CurrentStatus == IStepExecuter.Status.Completed;
             });
@@ -619,8 +620,11 @@ namespace MyBeatSaberScore
                     {
                         // 未プレイランク譜面のLeaderbordIdはScrappedDataに含まれていないので取得してくる必要がある
                         var info = await ScoreSaber.GetLeaderboard(item.Map.Hash, item.Map.MapDifficulty, item.Map.MapMode);
-                        var url = $"https://scoresaber.com/leaderboard/{info.id}";
-                        _ = OpenUrl(url);
+                        if (info.id > 0)
+                        {
+                            var url = $"https://scoresaber.com/leaderboard/{info.id}";
+                            _ = OpenUrl(url);
+                        }
                     }
                 }
             }

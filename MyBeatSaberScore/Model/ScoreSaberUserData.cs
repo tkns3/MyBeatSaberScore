@@ -11,6 +11,8 @@ namespace MyBeatSaberScore.Model
 {
     internal class ScoreSaberUserData
     {
+        private static readonly log4net.ILog _logger = log4net.LogManager.GetLogger(typeof(ScoreSaberUserData));
+
         /// <summary>
         /// ScoreSaberのProfileId
         /// </summary>
@@ -29,32 +31,32 @@ namespace MyBeatSaberScore.Model
         /// <summary>
         /// プレイ済みマップ。キー「PlayerScore.leaderboard.id」
         /// </summary>
-        public Dictionary<long, ScoreSaber.PlayerScore> PlayedScores { get; } = new();
+        public Dictionary<long, ScoreSaber.PlayerScore> PlayedScores { get; private set; } = new();
 
         /// <summary>
         /// プレイ(スコア更新)の履歴
         /// </summary>
         public ScoreSaberPlayHistory PlayHistory { get; private set; } = new();
 
-        /// <summary>
-        /// ユーザ用ディレクトリのパス
-        /// </summary>
-        private string _userDir = "";
+        private readonly string _legacyScoresPath = "";
+        private readonly string _legacyProfilePath = "";
+        private bool _hasPpv3Scores;
+        private ScoreSaber.PlayerProfile? _ppv3Profile;
 
         /// <summary>
         /// ScoreSaberから取得した全スコアの保存先パス
         /// </summary>
-        private string _scoresPath = "";
+        private readonly string _scoresPath = "";
 
         /// <summary>
         /// プレイ履歴の保存先パス
         /// </summary>
-        private string _historyPath = "";
+        private readonly string _historyPath = "";
 
         /// <summary>
         /// プロファイルデータの保存先パス
         /// </summary>
-        private string _profilePath = "";
+        private readonly string _profilePath = "";
 
         public ScoreSaberUserData()
         {
@@ -63,41 +65,44 @@ namespace MyBeatSaberScore.Model
         public ScoreSaberUserData(string profileId)
         {
             ProfileId = profileId;
-            _userDir = Path.Combine("data", "users", $"{ProfileId}");
-            _scoresPath = Path.Combine(_userDir, "scores.json");
-            _historyPath = Path.Combine(_userDir, "history.json");
-            _profilePath = Path.Combine(_userDir, "profile.json");
+            var userDir = Path.Combine("data", "users", ProfileId);
+            _legacyScoresPath = Path.Combine(userDir, "scores.json");
+            _legacyProfilePath = Path.Combine(userDir, "profile.json");
+            _scoresPath = Path.Combine(userDir, "scores-ppv3.json");
+            _profilePath = Path.Combine(userDir, "profile-ppv3.json");
+            _historyPath = Path.Combine(userDir, "history.json");
+            _hasPpv3Scores = File.Exists(_scoresPath);
             IsExistProfile = LoadProfileFromLocalFile();
         }
 
         private bool LoadProfileFromLocalFile()
         {
-            bool result = false;
-            if (File.Exists(_profilePath))
+            _ppv3Profile = Json.DeserializeFromLocalFile<ScoreSaber.PlayerProfile>(_profilePath);
+            if (_ppv3Profile?.id != ProfileId) _ppv3Profile = null;
+
+            var profile = _ppv3Profile;
+            if (!_hasPpv3Scores && (IsUsingLegacyScores || profile == null))
             {
-                var profile = Json.DeserializeFromLocalFile<ScoreSaber.PlayerProfile>(_profilePath);
-                if (profile != null && profile.id.Equals(ProfileId))
-                {
-                    Profile = profile;
-                    result = true;
-                }
+                profile = Json.DeserializeFromLocalFile<ScoreSaber.PlayerProfile>(_legacyProfilePath);
             }
-            Profile.id = ProfileId;
-            return result;
+            bool hasProfile = profile?.id == ProfileId;
+            Profile = hasProfile ? profile! : new ScoreSaber.PlayerProfile { id = ProfileId };
+            return hasProfile || _ppv3Profile != null;
         }
+
+        private bool IsUsingLegacyScores => !_hasPpv3Scores && File.Exists(_legacyScoresPath);
 
         private void LoadScoresFromLocalFile()
         {
-            if (File.Exists(_scoresPath))
+            var collection = Json.DeserializeFromLocalFile<ScoreSaber.PlayerScoreCollection>(_scoresPath);
+            _hasPpv3Scores = collection != null;
+            collection ??= Json.DeserializeFromLocalFile<ScoreSaber.PlayerScoreCollection>(_legacyScoresPath);
+            if (collection != null)
             {
-                var collection = Json.DeserializeFromLocalFile<ScoreSaber.PlayerScoreCollection>(_scoresPath);
-                if (collection != null)
+                foreach (var score in collection.playerScores)
                 {
-                    collection.playerScores.ForEach(score =>
-                    {
-                        PlayedScores[score.leaderboard.id] = score;
-                        PlayHistory.Add(score);
-                    });
+                    PlayedScores[score.leaderboard.id] = score;
+                    PlayHistory.Add(score);
                 }
             }
         }
@@ -110,24 +115,24 @@ namespace MyBeatSaberScore.Model
             PlayedScores.Clear();
             PlayHistory.Clear();
 
-            IsExistProfile = LoadProfileFromLocalFile();
             PlayHistory.LoadFromLocalFile(_historyPath);
             LoadScoresFromLocalFile();
+            IsExistProfile = LoadProfileFromLocalFile();
         }
 
-        public void SaveAllToLocalFile()
+        private void SaveScores(Dictionary<long, ScoreSaber.PlayerScore> scores, ScoreSaberPlayHistory history)
         {
-            if (ProfileId.Length == 0) return;
-
-            var collection = new ScoreSaber.PlayerScoreCollection()
+            var collection = new ScoreSaber.PlayerScoreCollection
             {
-                playerScores = PlayedScores.Values.ToList()
+                playerScores = scores.Values.ToList()
             };
-            collection.metadata.total = PlayedScores.Values.Count;
-
-            Json.SerializeToLocalFile(collection, _scoresPath);
-
-            PlayHistory.SaveToLocalFile(_historyPath);
+            collection.metadata.total = scores.Count;
+            history.SaveToLocalFile(_historyPath);
+            Json.SerializeToLocalFileAtomic(collection, _scoresPath);
+            PlayedScores = scores;
+            PlayHistory = history;
+            _hasPpv3Scores = true;
+            Profile = _ppv3Profile ?? new ScoreSaber.PlayerProfile { id = ProfileId };
         }
 
         public bool FetchLatestProfile()
@@ -142,8 +147,20 @@ namespace MyBeatSaberScore.Model
             var profile = await ScoreSaber.GetPlayerInfo(ProfileId);
             if (profile.id.Length > 0 && profile.id.Equals(ProfileId))
             {
-                Profile = profile;
-                Json.SerializeToLocalFile(Profile, _profilePath);
+                try
+                {
+                    Json.SerializeToLocalFileAtomic(profile, _profilePath);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
+                {
+                    _logger.Warn("Unable to save the ScoreSaber profile.", ex);
+                    return false;
+                }
+                _ppv3Profile = profile;
+                if (!IsUsingLegacyScores)
+                {
+                    Profile = profile;
+                }
                 IsExistProfile = true;
                 return true;
             }
@@ -161,20 +178,20 @@ namespace MyBeatSaberScore.Model
         public class FetchLatestScoresExecuter : IStepExecuter
         {
             private readonly ScoreSaberUserData _self;
-            private int _totalStep;
+            private readonly int _totalStep;
             private int _finishedStep;
-            private bool _isGetAll;
+            private readonly bool _isGetAll;
             private ScoreSaber.GetScoresResult _getResult = ScoreSaber.GetScoresResult.CONTINUE; // スコアセイバーからの取得に成功したかどうか
-            private List<ScoreSaber.PlayerScoreCollection> _collections = new();
+            private readonly Dictionary<long, ScoreSaber.PlayerScore> _receivedScores = new();
             private int _page = 1;
             private IStepExecuter.Status _status = IStepExecuter.Status.Processing;
 
             public FetchLatestScoresExecuter(ScoreSaberUserData self, bool isGetAll)
             {
                 _self = self;
-                _isGetAll = isGetAll;
-                var predict = (isGetAll) ? (int)_self.Profile.scoreStats.totalPlayCount : (int)_self.Profile.scoreStats.totalPlayCount - _self.PlayedScores.Count;
-                predict = (predict < 0) ? 1 : predict;
+                _isGetAll = isGetAll || !_self._hasPpv3Scores;
+                long playCount = _self._ppv3Profile?.scoreStats.totalPlayCount ?? _self.Profile.scoreStats.totalPlayCount;
+                var predict = _isGetAll ? Math.Max(playCount, _self.PlayedScores.Count) : Math.Max(0, playCount - _self.PlayedScores.Count);
                 _totalStep = (int)Math.Ceiling((double)predict / 100) + 1; // 通信N回 + 構築1回 ※通信回数は予測なので前後する可能性あり
                 _finishedStep = 0;
             }
@@ -196,17 +213,26 @@ namespace MyBeatSaberScore.Model
                 }
                 else if (_getResult == ScoreSaber.GetScoresResult.FINISH)
                 {
-                    _collections.ForEach(collection =>
+                    try
                     {
-                        collection.playerScores.ForEach(score =>
+                        var scores = _isGetAll
+                            ? new Dictionary<long, ScoreSaber.PlayerScore>()
+                            : new Dictionary<long, ScoreSaber.PlayerScore>(_self.PlayedScores);
+                        var history = _self.PlayHistory.Clone();
+                        foreach (var (leaderboardId, score) in _receivedScores)
                         {
-                            _self.PlayedScores[score.leaderboard.id] = score;
-                            _self.PlayHistory.Add(score);
-                        });
-                    });
-
-                    _finishedStep = _totalStep;
-                    _status = IStepExecuter.Status.Completed;
+                            scores[leaderboardId] = score;
+                            history.Add(score);
+                        }
+                        _self.SaveScores(scores, history);
+                        _finishedStep = _totalStep;
+                        _status = IStepExecuter.Status.Completed;
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
+                    {
+                        _logger.Warn("Unable to save ScoreSaber scores.", ex);
+                        _status = IStepExecuter.Status.Failed;
+                    }
                     return _status;
                 }
                 else
@@ -222,25 +248,19 @@ namespace MyBeatSaberScore.Model
                 task.Wait();
                 (_getResult, var collection) = task.Result;
 
-                if (_getResult == ScoreSaber.GetScoresResult.CONTINUE)
+                if (_getResult == ScoreSaber.GetScoresResult.FAIL)
                 {
-                    // 後でまとめて処理するために取得したデータを残しておく
-                    _collections.Add(collection);
+                    return;
+                }
 
-                    if (!_isGetAll)
+                foreach (var score in collection.playerScores)
+                {
+                    long leaderboardId = score.leaderboard.id;
+                    _receivedScores.TryAdd(leaderboardId, score);
+                    if (!_isGetAll && _self.PlayedScores.TryGetValue(leaderboardId, out var played) &&
+                        played.score.id == score.score.id && played.score.timeSet == score.score.timeSet)
                     {
-                        // ローカルに保持していないデータをすべて取得できたか確認する
-                        foreach (var score in collection.playerScores)
-                        {
-                            // 更新日が同じデータがローカルにあればすべて取得できた
-                            if (_self.PlayedScores.TryGetValue(score.leaderboard.id, out var played))
-                            {
-                                if (played.score.timeSet == score.score.timeSet)
-                                {
-                                    _getResult = ScoreSaber.GetScoresResult.FINISH;
-                                }
-                            }
-                        }
+                        _getResult = ScoreSaber.GetScoresResult.FINISH;
                     }
                 }
 

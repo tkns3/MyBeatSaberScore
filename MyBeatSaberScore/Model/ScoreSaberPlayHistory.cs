@@ -3,18 +3,17 @@ using MyBeatSaberScore.Utility;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 
 namespace MyBeatSaberScore.Model
 {
     public class ScoreSaberPlayHistory
     {
         readonly Dictionary<long, SpecificMapPlayHistory> _resultsByLeaderboardId = new();
-        readonly SortedList<DateTimeOffset, PlayResult> _allResults = new();
 
         public void LoadFromLocalFile(string path)
         {
-            _resultsByLeaderboardId.Clear();
-            _allResults.Clear();
+            Clear();
 
             if (File.Exists(path))
             {
@@ -25,13 +24,23 @@ namespace MyBeatSaberScore.Model
 
         public void SaveToLocalFile(string path)
         {
-            Json.SerializeToLocalFile(_allResults.Values, path);
+            var results = _resultsByLeaderboardId.Values.SelectMany(history => history.Results);
+            Json.SerializeToLocalFileAtomic(results.OrderBy(result => result.timeSet), path);
+        }
+
+        internal ScoreSaberPlayHistory Clone()
+        {
+            var history = new ScoreSaberPlayHistory();
+            foreach (var result in _resultsByLeaderboardId.Values.SelectMany(history => history.Results))
+            {
+                history.Add(result);
+            }
+            return history;
         }
 
         public void Clear()
         {
             _resultsByLeaderboardId.Clear();
-            _allResults.Clear();
         }
 
         public void Add(PlayResult result)
@@ -41,7 +50,6 @@ namespace MyBeatSaberScore.Model
                 _resultsByLeaderboardId[result.leaderboardId] = new();
             }
             _resultsByLeaderboardId[result.leaderboardId].Add(result);
-            _ = _allResults.TryAdd(result.timeSet, result);
         }
 
         public void Add(ScoreSaber.PlayerScore score)
@@ -63,6 +71,7 @@ namespace MyBeatSaberScore.Model
                 fullCombo = score.score.fullCombo,
                 hmd = score.score.hmd,
                 hasReplay = score.score.hasReplay,
+                playOutcome = score.score.playOutcome,
                 timeSet = score.score.timeSet
             });
         }
@@ -108,6 +117,8 @@ namespace MyBeatSaberScore.Model
 
             public bool hasReplay { get; set; }
 
+            public string? playOutcome { get; set; }
+
             public DateTimeOffset timeSet { get; set; }
         }
 
@@ -115,22 +126,32 @@ namespace MyBeatSaberScore.Model
         {
             readonly SortedList<DateTimeOffset, PlayResult> _results = new();
 
+            internal IEnumerable<PlayResult> Results => _results.Values;
+
             public void Add(PlayResult result)
             {
+                // Old caches omitted fractional seconds. Preserve the existing history entry for that play.
+                var second = result.timeSet.AddTicks(-(result.timeSet.Ticks % TimeSpan.TicksPerSecond));
+                if (second != result.timeSet && _results.TryGetValue(second, out var legacy) && legacy.id == result.id)
+                {
+                    return;
+                }
                 _ = _results.TryAdd(result.timeSet, result);
             }
 
             public int Count { get { return _results.Count; } }
 
-            public long LatestChange()
+            public long LatestChange(bool unmodified = false)
             {
+                long ScoreOf(PlayResult result) => unmodified ? result.baseScore : result.modifiedScore;
+
                 if (_results.Count > 1)
                 {
-                    return _results.Values[^1].modifiedScore - _results.Values[^2].modifiedScore;
+                    return ScoreOf(_results.Values[^1]) - ScoreOf(_results.Values[^2]);
                 }
                 else if (_results.Count == 1)
                 {
-                    return _results.Values[0].modifiedScore;
+                    return ScoreOf(_results.Values[0]);
                 }
                 else
                 {
@@ -142,11 +163,11 @@ namespace MyBeatSaberScore.Model
             {
                 if (_results.Count > 1)
                 {
-                    return (!IsFailre(_results.Values[^1].modifiers) && IsFailre(_results.Values[^2].modifiers));
+                    return !IsFailure(_results.Values[^1]) && IsFailure(_results.Values[^2]);
                 }
                 else if (_results.Count == 1)
                 {
-                    return !IsFailre(_results.Values[0].modifiers);
+                    return !IsFailure(_results.Values[0]);
                 }
                 else
                 {
@@ -154,19 +175,10 @@ namespace MyBeatSaberScore.Model
                 }
             }
 
-            private bool IsFailre(string modifiers)
+            private static bool IsFailure(PlayResult result)
             {
-                if (modifiers.Length > 0)
-                {
-                    foreach (var f in Config.Failures)
-                    {
-                        if (modifiers.Contains(f))
-                        {
-                            return true;
-                        }
-                    }
-                }
-                return false;
+                return (result.playOutcome != null && result.playOutcome != "CLEAR") ||
+                    ScoreBase.IsFailureByConfig(result.modifiers);
 
             }
         }

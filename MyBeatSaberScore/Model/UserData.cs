@@ -46,7 +46,7 @@ namespace MyBeatSaberScore.Model
                     var key = KeyOfScoreDictionary(score);
                     if (_scoreDic.TryGetValue(key, out var map))
                     {
-                        map.ScoreSaber.Set(map.Map, score, results);
+                        map.SetScoreSaber(score, results);
                     }
                     else
                     {
